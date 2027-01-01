@@ -8,6 +8,7 @@ depends: []
 // clang-format on
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -16,6 +17,7 @@ depends: []
 #include "database.hpp"
 #include "gpio.hpp"
 #include "libxr_def.hpp"
+#include "logger.hpp"
 #include "message.hpp"
 #include "ramfs.hpp"
 #include "spi.hpp"
@@ -138,18 +140,19 @@ class ICM20948
             LibXR::Topic::CreateTopic<decltype(gyro_data_)>(param.gyro_topic_name)),
         topic_accl_(
             LibXR::Topic::CreateTopic<decltype(accl_data_)>(param.accl_topic_name)),
-        cs_(std::addressof(cs_pin)),
         int_(std::addressof(int_pin)),
-        spi_(std::addressof(spi)),
+        spi_dev_(spi.RegisterDevice(&cs_pin, false)),
+        spi_lock_(LibXR::MakeSync(spi_dev_.Lock)),
+        sync_rw_(LibXR::MakeSync(spi_dev_.ReadAndWrite,
+                                 std::chrono::milliseconds{kSpiTimeoutMs})),
         rotation_(std::move(param.rotation)),
-        op_spi_(sem_spi_),
         cmd_file_(LibXR::RamFS::CreateFile("icm20948", CommandFunc, this)),
         gyro_data_key_(database, "icm20948_gyro_data",
                        Eigen::Matrix<float, 3, 1>(0.0f, 0.0f, 0.0f))
   {
     ramfs.bin_.Add(cmd_file_);
 
-    cs_->Write(true);
+    cs_pin.Write(true);
     int_->DisableInterrupt();
     int_->SetConfig({.direction = LibXR::GPIO::Direction::RISING_INTERRUPT,
                      .pull = LibXR::GPIO::Pull::NONE});
@@ -380,11 +383,24 @@ class ICM20948
 
   static void ThreadFunc(ICM20948* self)
   {
+    bool read_failed = false;
     while (true)
     {
-      if (self->new_data_.Wait() == LibXR::ErrorCode::OK)
+      if (self->new_data_.Wait(50) == LibXR::ErrorCode::OK)
       {
-        self->ReadSample();
+        if (self->ReadSample())
+        {
+          read_failed = false;
+        }
+        else if (!read_failed)
+        {
+          read_failed = true;
+          XR_LOG_WARN("ICM20948: SPI read failed.");
+        }
+      }
+      else
+      {
+        XR_LOG_WARN("ICM20948: wait timeout.");
       }
     }
   }
@@ -395,7 +411,11 @@ class ICM20948
     config.clock_polarity = LibXR::SPI::ClockPolarity::HIGH;
     config.clock_phase = LibXR::SPI::ClockPhase::EDGE_2;
     config.prescaler = LibXR::SPI::Prescaler::DIV_32;
-    spi_->SetConfig(config);
+    auto lock_guard = spi_lock_();
+    if (lock_guard.Error() == LibXR::ErrorCode::OK)
+    {
+      spi_dev_.GetBus().SetConfig(config);
+    }
   }
 
   bool SelectBank(uint8_t bank)
@@ -405,31 +425,45 @@ class ICM20948
 
   bool WriteRegister(uint8_t reg, uint8_t data)
   {
-    cs_->Write(false);
-    auto ans = spi_->MemWrite(reg, data, op_spi_);
-    cs_->Write(true);
-    return ans == LibXR::ErrorCode::OK;
+    const uint8_t tx[2] = {static_cast<uint8_t>(reg & 0x7FU), data};
+    return sync_rw_(LibXR::RawData{}, LibXR::ConstRawData(tx, sizeof(tx))) ==
+           LibXR::ErrorCode::OK;
   }
 
   bool ReadRegister(uint8_t reg, uint8_t& data) { return ReadRegisters(reg, &data, 1); }
 
   bool ReadRegisters(uint8_t reg, uint8_t* data, uint8_t len)
   {
-    cs_->Write(false);
-    auto ans = spi_->MemRead(reg, {data, static_cast<size_t>(len)}, op_spi_);
-    cs_->Write(true);
-    return ans == LibXR::ErrorCode::OK;
+    const size_t total = static_cast<size_t>(len) + 1U;
+    if (total > sizeof(tx_buf_))
+    {
+      return false;
+    }
+    std::memset(tx_buf_, 0, total);
+    tx_buf_[0] = static_cast<uint8_t>(reg | 0x80U);
+    const auto ans =
+        sync_rw_(LibXR::RawData(rx_buf_, total), LibXR::ConstRawData(tx_buf_, total));
+    if (ans != LibXR::ErrorCode::OK)
+    {
+      return false;
+    }
+    if (len > 0U)
+    {
+      std::memcpy(data, rx_buf_ + 1U, len);
+    }
+    return true;
   }
 
-  void ReadSample()
+  bool ReadSample()
   {
     if (!ReadRegisters(BANK0_ACCEL_XOUT_H, buffer_, READ_LEN))
     {
-      return;
+      return false;
     }
     Parse();
     topic_accl_.Publish(accl_data_);
     topic_gyro_.Publish(gyro_data_);
+    return true;
   }
 
   void Parse()
@@ -521,14 +555,18 @@ class ICM20948
   Eigen::Matrix<std::int64_t, 3, 1> gyro_cali_;
 
   uint8_t buffer_[READ_LEN] = {};
+  uint8_t tx_buf_[READ_LEN + 1U] = {};
+  uint8_t rx_buf_[READ_LEN + 1U] = {};
   Eigen::Matrix<float, 3, 1> gyro_data_, accl_data_;
 
+  static constexpr uint32_t kSpiTimeoutMs = 20U;
   LibXR::Topic topic_gyro_, topic_accl_;
-  LibXR::GPIO *cs_, *int_;
-  LibXR::SPI* spi_;
+  LibXR::GPIO* int_;
+  LibXR::SPIDevice spi_dev_;
+  LibXR::Sync<&LibXR::BusDevice::Lock> spi_lock_;
+  LibXR::SyncTimed<&LibXR::SPIDevice::ReadAndWrite> sync_rw_;
   LibXR::Quaternion<float> rotation_;
-  LibXR::Semaphore sem_spi_, new_data_;
-  LibXR::SPI::OperationRW op_spi_;
+  LibXR::Semaphore new_data_;
   LibXR::Thread thread_;
   LibXR::RamFS::File cmd_file_;
   LibXR::Database::Key<Eigen::Matrix<float, 3, 1>> gyro_data_key_;
