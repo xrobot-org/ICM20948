@@ -8,6 +8,7 @@ depends: []
 // clang-format on
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -19,7 +20,9 @@ depends: []
 #include "libxr_def.hpp"
 #include "logger.hpp"
 #include "message.hpp"
+#include "mutex.hpp"
 #include "ramfs.hpp"
+#include "semaphore.hpp"
 #include "spi.hpp"
 #include "thread.hpp"
 #include "transform.hpp"
@@ -144,14 +147,12 @@ class ICM20948
         spi_dev_(spi.RegisterDevice(&cs_pin, false)),
         spi_lock_(LibXR::MakeSync(spi_dev_.Lock)),
         sync_rw_(LibXR::MakeSync(spi_dev_.ReadAndWrite,
-                                 std::chrono::milliseconds{kSpiTimeoutMs})),
+                                 std::chrono::milliseconds{SPI_TIMEOUT_MS})),
         rotation_(std::move(param.rotation)),
         cmd_file_(LibXR::RamFS::CreateFile("icm20948", CommandFunc, this)),
         gyro_data_key_(database, "icm20948_gyro_data",
                        Eigen::Matrix<float, 3, 1>(0.0f, 0.0f, 0.0f))
   {
-    ramfs.bin_.Add(cmd_file_);
-
     cs_pin.Write(true);
     int_->DisableInterrupt();
     int_->SetConfig({.direction = LibXR::GPIO::Direction::RISING_INTERRUPT,
@@ -168,6 +169,8 @@ class ICM20948
       LibXR::Thread::Sleep(100);
     }
     XR_LOG_PASS("ICM20948: Init success, who_am_i=0x%02X.", who_am_i_);
+
+    ramfs.bin_.Add(cmd_file_);
 
     thread_.Create(this, ThreadFunc, "icm20948_thread", param.task_stack_depth,
                    LibXR::Thread::Priority::REALTIME);
@@ -254,28 +257,51 @@ class ICM20948
         self->gyro_data_key_.data_.z());
   }
 
+  static float CaliMean(int64_t sum, uint32_t cnt)
+  {
+    const int64_t denom = static_cast<int64_t>(cnt);
+    const int64_t q = sum / denom;
+    const int64_t r = sum % denom;
+    return static_cast<float>(q) + static_cast<float>(r) / static_cast<float>(cnt);
+  }
+
   static int Calibrate(ICM20948* self)
   {
-    self->gyro_data_key_.data_.x() = 0.0f;
-    self->gyro_data_key_.data_.y() = 0.0f;
-    self->gyro_data_key_.data_.z() = 0.0f;
-    self->gyro_cali_ = Eigen::Matrix<std::int64_t, 3, 1>(0, 0, 0);
-    self->cali_counter_ = 0;
-    self->in_cali_ = true;
+    {
+      LibXR::Mutex::LockGuard lock(self->cali_mutex_);
+      self->gyro_cali_ = Eigen::Matrix<std::int64_t, 3, 1>(0, 0, 0);
+      self->cali_counter_ = 0;
+      self->in_cali_.store(1U, std::memory_order_release);
+    }
     LibXR::STDIO::Printf<"cali start\r\n">();
     LibXR::Thread::Sleep(3000);
     LibXR::Thread::Sleep(60000);
-    self->in_cali_ = false;
+
+    Eigen::Matrix<std::int64_t, 3, 1> cali_sum;
+    uint32_t cali_cnt = 0;
+    {
+      LibXR::Mutex::LockGuard lock(self->cali_mutex_);
+      self->in_cali_.store(0U, std::memory_order_release);
+      cali_sum = self->gyro_cali_;
+      cali_cnt = self->cali_counter_;
+    }
     LibXR::Thread::Sleep(1000);
 
-    if (!SaveCalibration(self))
+    if (cali_cnt == 0)
     {
       LibXR::STDIO::Printf<"cali failed\r\n">();
       return -1;
     }
 
-    WriteOffset(self);
-    if (self->gyro_data_key_.Set(self->gyro_data_key_.data_) == LibXR::ErrorCode::OK)
+    const float scale = self->GetGyroLSB();
+    const Eigen::Matrix<float, 3, 1> new_bias(
+        CaliMean(cali_sum.data()[0], cali_cnt) * scale,
+        CaliMean(cali_sum.data()[1], cali_cnt) * scale,
+        CaliMean(cali_sum.data()[2], cali_cnt) * scale);
+
+    LibXR::STDIO::Printf<"offset x=%.3f y=%.3f z=%.3f\r\n">(new_bias.x(), new_bias.y(),
+                                                            new_bias.z());
+    if (self->gyro_data_key_.Set(new_bias) == LibXR::ErrorCode::OK)
     {
       LibXR::STDIO::Printf<"cali saved\r\n">();
       return 0;
@@ -285,23 +311,12 @@ class ICM20948
     return -1;
   }
 
-  static bool SaveCalibration(ICM20948* self)
+  bool Init()
   {
-    if (self->cali_counter_ == 0)
+    if (!ConfigureBus())
     {
       return false;
     }
-
-    float scale = self->GetGyroLSB() / static_cast<float>(self->cali_counter_);
-    self->gyro_data_key_.data_.x() = self->gyro_cali_.data()[0] * scale;
-    self->gyro_data_key_.data_.y() = self->gyro_cali_.data()[1] * scale;
-    self->gyro_data_key_.data_.z() = self->gyro_cali_.data()[2] * scale;
-    return true;
-  }
-
-  bool Init()
-  {
-    ConfigureBus();
     if (!SelectBank(0))
     {
       return false;
@@ -405,17 +420,18 @@ class ICM20948
     }
   }
 
-  void ConfigureBus()
+  bool ConfigureBus()
   {
     LibXR::SPI::Configuration config;
     config.clock_polarity = LibXR::SPI::ClockPolarity::HIGH;
     config.clock_phase = LibXR::SPI::ClockPhase::EDGE_2;
     config.prescaler = LibXR::SPI::Prescaler::DIV_32;
     auto lock_guard = spi_lock_();
-    if (lock_guard.Error() == LibXR::ErrorCode::OK)
+    if (lock_guard.Error() != LibXR::ErrorCode::OK)
     {
-      spi_dev_.GetBus().SetConfig(config);
+      return false;
     }
+    return spi_dev_.GetBus().SetConfig(config) == LibXR::ErrorCode::OK;
   }
 
   bool SelectBank(uint8_t bank)
@@ -483,12 +499,16 @@ class ICM20948
       gyro_raw[i] = static_cast<float>(gyro_raw_i16[i]) * GetGyroLSB();
     }
 
-    if (in_cali_)
+    if (in_cali_.load(std::memory_order_acquire) != 0U)
     {
-      gyro_cali_.data()[0] += gyro_raw_i16[0];
-      gyro_cali_.data()[1] += gyro_raw_i16[1];
-      gyro_cali_.data()[2] += gyro_raw_i16[2];
-      cali_counter_++;
+      LibXR::Mutex::LockGuard lock(cali_mutex_);
+      if (in_cali_.load(std::memory_order_relaxed) != 0U)
+      {
+        gyro_cali_.data()[0] += gyro_raw_i16[0];
+        gyro_cali_.data()[1] += gyro_raw_i16[1];
+        gyro_cali_.data()[2] += gyro_raw_i16[2];
+        cali_counter_++;
+      }
     }
 
     int16_t temp_raw = static_cast<int16_t>(buffer_[12] << 8 | buffer_[13]);
@@ -550,7 +570,7 @@ class ICM20948
   float temperature_ = 0.0f;
   uint8_t who_am_i_ = 0;
   bool init_ok_ = false;
-  bool in_cali_ = false;
+  std::atomic<uint32_t> in_cali_{0U};
   uint32_t cali_counter_ = 0;
   Eigen::Matrix<std::int64_t, 3, 1> gyro_cali_;
 
@@ -559,7 +579,7 @@ class ICM20948
   uint8_t rx_buf_[READ_LEN + 1U] = {};
   Eigen::Matrix<float, 3, 1> gyro_data_, accl_data_;
 
-  static constexpr uint32_t kSpiTimeoutMs = 20U;
+  static constexpr uint32_t SPI_TIMEOUT_MS = 20U;
   LibXR::Topic topic_gyro_, topic_accl_;
   LibXR::GPIO* int_;
   LibXR::SPIDevice spi_dev_;
@@ -570,4 +590,5 @@ class ICM20948
   LibXR::Thread thread_;
   LibXR::RamFS::File cmd_file_;
   LibXR::Database::Key<Eigen::Matrix<float, 3, 1>> gyro_data_key_;
+  LibXR::Mutex cali_mutex_;
 };
